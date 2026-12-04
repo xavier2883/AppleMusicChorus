@@ -1,0 +1,53 @@
+name: Release macOS Universal DMG
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version (e.g. 1.2.0)'
+        required: true
+        default: '1.2.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine version
+        id: ver
+        run: |
+          if [[ "${GITHUB_REF_TYPE}" == "tag" ]]; then
+            echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=${{ github.event.inputs.version }}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Run tests
+        run: swift test --disable-xctest --enable-swift-testing
+
+      - name: Build Universal .app and .dmg
+        env:
+          VERSION: ${{ steps.ver.outputs.version }}
+        run: |
+          chmod +x scripts/build_app.sh
+          ./scripts/build_app.sh --universal --dmg
+
+      - name: Zip .app bundle
+        run: |
+          cd dist
+          ditto -c -k --sequesterRsrc --keepParent AppleMusicChorus.app "AppleMusicChorus-${{ steps.ver.outputs.version }}-universal.zip"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: |
+            dist/AppleMusicChorus-${{ steps.ver.outputs.version }}.dmg
+            dist/AppleMusicChorus-${{ steps.ver.outputs.version }}-universal.zip
