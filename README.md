@@ -234,6 +234,7 @@ Sources/
 │   ├── ChorusStore.swift          # Atomic JSON store, dual-key index, legacy DB migration
 │   ├── ChorusResolver.swift       # 6-tier resolver + in-flight dedup + lookahead prefetch
 │   ├── CruiseStateMachine.swift   # Streaming buffer retry, fade-out trigger, repeat-one guard
+│   ├── PlaybackSnapshotStabilizer.swift # Anti-flicker jump/skip transition grace & debounce
 │   └── Resources/
 │       └── hot_chorus_seed.json   # 353 verified popular chorus intervals (~19 KB)
 └── AppleMusicChorus/              # macOS SwiftUI MenuBarExtra application

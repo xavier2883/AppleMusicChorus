@@ -456,4 +456,142 @@ struct ChorusCoreTests {
         #expect(hit2?.start == 48.0)
         #expect(mock.requestCount == reqsBefore)
     }
+
+    // MARK: - Playback Snapshot Anti-Flicker Stabilizer Tests
+
+    @Test("Stabilizer holds active track across chorus-jump stopped/paused/transient buffering gaps")
+    func stabilizerAbsorbsChorusJumpBufferingFlicker() {
+        var st = PlaybackSnapshotStabilizer()
+        let playing = TrackInfo(
+            persistentID: "TRACK_1",
+            name: "晴天",
+            artist: "周杰伦",
+            album: "叶惠美",
+            duration: 269.0,
+            position: 1.0,
+            state: .playing
+        )
+
+        // Initial playing snapshot establishes stable state
+        #expect(st.process(.track(playing), at: 100.0) == .track(playing, isRawPlaying: true))
+
+        // Controller initiates jump to chorus at t = 100.2 -> enters 8s transition grace window
+        st.notePlaybackAction(at: 100.2)
+        #expect(st.shouldIgnoreStoppedNotification(at: 101.0))
+
+        // Apple Music reports 5 seconds of STOPPED + transient metadata errors while seeking lossless stream
+        for step in 1...8 {
+            let t = 100.2 + Double(step) * 0.65
+            let res = st.process(step % 3 == 0 ? .transientFailure : .stopped, at: t)
+            if case .holdCurrent = res {
+                // Expected: never clears active track during jump buffering!
+            } else {
+                Issue.record("Unexpectedly cleared track during seek buffering at t=\(t): \(res)")
+            }
+        }
+
+        // Apple Music briefly reports `.paused` for 1 poll right as the chorus finishes buffering
+        let pausedBlip = TrackInfo(
+            persistentID: "TRACK_1",
+            name: "晴天",
+            artist: "周杰伦",
+            album: "叶惠美",
+            duration: 269.0,
+            position: 84.8,
+            state: .paused
+        )
+        let resPaused = st.process(.track(pausedBlip), at: 102.0)
+        if case .track(let stabilized, let isRawPlaying) = resPaused {
+            #expect(stabilized.state == .playing)
+            #expect(!isRawPlaying)
+        } else {
+            Issue.record("Expected stabilized playing track during transient pause blip, got \(resPaused)")
+        }
+
+        // Next poll resumes `.playing` cleanly
+        let resumed = TrackInfo(
+            persistentID: "TRACK_1",
+            name: "晴天",
+            artist: "周杰伦",
+            album: "叶惠美",
+            duration: 269.0,
+            position: 85.4,
+            state: .playing
+        )
+        #expect(st.process(.track(resumed), at: 102.65) == .track(resumed, isRawPlaying: true))
+    }
+
+    @Test("Stabilizer preserves duration/PID glitches and cleanly handles real pause, real stop, and quit")
+    func stabilizerPreservesMetadataAndHandlesRealStateChanges() {
+        var st = PlaybackSnapshotStabilizer()
+        let playing = TrackInfo(
+            persistentID: "PID_42",
+            name: "十年",
+            artist: "陈奕迅",
+            album: "黑白灰",
+            duration: 205.0,
+            position: 61.0,
+            state: .playing
+        )
+        #expect(st.process(.track(playing), at: 200.0) == .track(playing, isRawPlaying: true))
+
+        // Glitchy streaming snapshot with duration == 0 and empty persistentID -> preserves 205.0 & PID_42
+        let glitch = TrackInfo(
+            persistentID: "",
+            name: "十年",
+            artist: "陳奕迅",
+            album: "",
+            duration: 0.0,
+            position: 61.7,
+            state: .playing
+        )
+        let resGlitch = st.process(.track(glitch), at: 200.7)
+        if case .track(let stabilized, let isRawPlaying) = resGlitch {
+            #expect(isRawPlaying)
+            #expect(stabilized.duration == 205.0)
+            #expect(stabilized.persistentID == "PID_42")
+            #expect(stabilized.album == "黑白灰")
+            #expect(stabilized.isEligibleForChorus)
+        } else {
+            Issue.record("Expected metadata-stabilized track, got \(resGlitch)")
+        }
+
+        // Genuine user pause (outside transition) confirmed by distributed notification transitions immediately
+        st.noteDistributedNotification(playerState: "Paused", at: 210.0)
+        let userPaused = TrackInfo(
+            persistentID: "PID_42",
+            name: "十年",
+            artist: "陈奕迅",
+            album: "黑白灰",
+            duration: 205.0,
+            position: 70.0,
+            state: .paused
+        )
+        #expect(st.process(.track(userPaused), at: 210.1) == .track(userPaused, isRawPlaying: false))
+
+        // Sustained real stop outside transition clears only after >= 6 polls & >= 5.0s
+        for i in 0..<5 {
+            let r = st.process(.stopped, at: 220.0 + Double(i) * 1.0)
+            if case .holdCurrent = r {
+                // Expected while confirming stop
+            } else {
+                Issue.record("Cleared too early on poll \(i): \(r)")
+            }
+        }
+        let cleared = st.process(.stopped, at: 225.2)
+        if case .clearActiveTrack = cleared {
+            #expect(st.lastStableTrack == nil)
+        } else {
+            Issue.record("Expected clearActiveTrack after sustained stop, got \(cleared)")
+        }
+
+        // Music.app quit clears immediately
+        _ = st.process(.track(playing), at: 230.0)
+        let quitRes = st.process(.musicNotRunning, at: 231.0)
+        if case .clearActiveTrack = quitRes {
+            #expect(st.lastStableTrack == nil)
+        } else {
+            Issue.record("Expected immediate clear on musicNotRunning, got \(quitRes)")
+        }
+    }
 }

@@ -4,7 +4,28 @@ import Combine
 import Foundation
 
 @MainActor
+final class MenuBarIconModel: ObservableObject {
+    @Published private(set) var symbolName: String = "music.quarternote.3"
+
+    func update(enabled: Bool, isPlaying: Bool) {
+        let next: String
+        if !enabled {
+            next = "music.note"
+        } else if isPlaying {
+            next = "waveform"
+        } else {
+            next = "music.quarternote.3"
+        }
+        if symbolName != next {
+            symbolName = next
+        }
+    }
+}
+
+@MainActor
 final class ChorusController: ObservableObject {
+    let iconModel = MenuBarIconModel()
+
     @Published var currentTrack: TrackInfo?
     /// Pure (un-padded) chorus window from manual/cache/seed/Netease/LRCLIB/estimate.
     @Published var currentWindow: ChorusWindow?
@@ -42,11 +63,11 @@ final class ChorusController: ObservableObject {
     private var resolveTask: Task<Void, Never>?
     private var prefetchTask: Task<Void, Never>?
     private var fadeTask: Task<Void, Never>?
+    private var volumeSafetyTask: Task<Void, Never>?
     private var toastClearTask: Task<Void, Never>?
 
-    /// Anti-flicker debounce for transient STOPPED / NO_TRACK gaps during seeks & track switches.
-    private var consecutiveEmptySnapshots = 0
-    private var firstEmptySnapshotAt: TimeInterval?
+    /// Deterministic anti-flicker stabilizer for seek/skip buffering & metadata glitches.
+    private var stabilizer = PlaybackSnapshotStabilizer()
 
     private var lastKnownVolume: Int?
     private var savedVolumeBeforeFade: Int?
@@ -76,6 +97,7 @@ final class ChorusController: ObservableObject {
             self.settings = await store.getSettings()
             self.cacheStats = await store.stats()
             self.hotSeedCount = await resolver.seedCount
+            self.updateMenuBarIcon()
             self.configureHotKeys()
             self.startMonitoring()
             await self.refreshNow()
@@ -114,12 +136,20 @@ final class ChorusController: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            let stateStr = (note.userInfo?["Player State"] as? String)?.lowercased()
+            let stateStr = (note.userInfo?["Player State"] as? String)?.lowercased() ?? ""
             Task { @MainActor [weak self] in
+                guard let self else { return }
+                let now = Date().timeIntervalSince1970
+                self.stabilizer.noteDistributedNotification(playerState: stateStr, at: now)
                 if stateStr == "stopped" {
-                    try? await Task.sleep(nanoseconds: 500_000_000)
+                    // During seek / skip buffering, Apple Music routinely broadcasts a spurious "Stopped"
+                    // notification; ignore it and let the regular poll timer verify calmly.
+                    if self.stabilizer.shouldIgnoreStoppedNotification(at: now) {
+                        return
+                    }
+                    try? await Task.sleep(nanoseconds: 600_000_000)
                 }
-                await self?.refreshNow()
+                await self.refreshNow()
             }
         }
 
@@ -181,49 +211,51 @@ final class ChorusController: ObservableObject {
             return
         }
 
+        let now = Date().timeIntervalSince1970
+        let rawObservation: RawPlayerObservation
+        var soundVolume: Int?
+
         switch result {
         case .musicNotRunning:
-            clearActiveTrackState()
-            scheduleTimer(interval: 3.0)
-            return
-
+            rawObservation = .musicNotRunning
         case .transientFailure:
-            // Never wipe the currently displayed track on a transient AppleScript hiccup!
-            scheduleTimer(interval: currentTrack?.state == .playing ? 0.5 : 2.0)
-            return
-
+            rawObservation = .transientFailure
         case .stoppedOrNoTrack:
-            // Anti-flicker debounce: Music.app routinely reports STOPPED / NO_TRACK for 0.2–1.2s
-            // while buffering online streams, seeking, or switching tracks.
-            let now = Date().timeIntervalSince1970
-            if currentTrack == nil {
-                scheduleTimer(interval: 2.5)
-                return
-            }
-            if firstEmptySnapshotAt == nil {
-                firstEmptySnapshotAt = now
-            }
-            consecutiveEmptySnapshots += 1
-            let elapsed = now - (firstEmptySnapshotAt ?? now)
-            if consecutiveEmptySnapshots >= 4 && elapsed >= 2.5 {
-                clearActiveTrackState()
-                scheduleTimer(interval: 2.5)
-            } else {
-                // Keep showing current track cleanly and re-check soon
-                scheduleTimer(interval: 0.5)
-            }
-            return
-
+            rawObservation = .stopped
         case .track(let snapshot):
-            consecutiveEmptySnapshots = 0
-            firstEmptySnapshotAt = nil
-            await handleActiveSnapshot(snapshot)
+            rawObservation = .track(snapshot.track)
+            soundVolume = snapshot.soundVolume
+        }
+
+        switch stabilizer.process(rawObservation, at: now) {
+        case .clearActiveTrack(let interval):
+            if currentTrack != nil {
+                clearActiveTrackState()
+            }
+            scheduleTimer(interval: interval)
+
+        case .holdCurrent(let interval):
+            // Keep displaying the active track seamlessly while Music buffers or seeks.
+            scheduleTimer(interval: interval)
+
+        case .track(let stabilizedTrack, let isRawPlaying):
+            await handleActiveSnapshot(
+                track: stabilizedTrack,
+                soundVolume: soundVolume,
+                isRawPlaying: isRawPlaying
+            )
         }
     }
 
+    private func updateMenuBarIcon() {
+        iconModel.update(
+            enabled: settings.enabled,
+            isPlaying: currentTrack?.state == .playing
+        )
+    }
+
     private func clearActiveTrackState() {
-        consecutiveEmptySnapshots = 0
-        firstEmptySnapshotAt = nil
+        stabilizer.reset()
         currentTrack = nil
         currentWindow = nil
         resolvedTrackKey = nil
@@ -234,16 +266,21 @@ final class ChorusController: ObservableObject {
         prefetchTask?.cancel()
         restoreVolumeIfFading()
         stateMachine.resetAll()
+        updateMenuBarIcon()
     }
 
-    private func handleActiveSnapshot(_ snapshot: PlayerSnapshot) async {
-        let track = snapshot.track
-        if savedVolumeBeforeFade == nil, let vol = snapshot.soundVolume {
+    private func handleActiveSnapshot(
+        track: TrackInfo,
+        soundVolume: Int?,
+        isRawPlaying: Bool
+    ) async {
+        if savedVolumeBeforeFade == nil, let vol = soundVolume {
             lastKnownVolume = vol
         }
 
         let trackChanged = (currentTrack?.persistentID != track.persistentID) || (currentTrack?.trackKey != track.trackKey)
         currentTrack = track
+        updateMenuBarIcon()
 
         // Adaptive polling: responsive 0.65s while playing (avoids saturating Music Apple Events), quiet 2.5s while paused
         scheduleTimer(interval: track.state == .playing ? 0.65 : 2.5)
@@ -253,7 +290,7 @@ final class ChorusController: ObservableObject {
         }
 
         if trackChanged || resolvedTrackKey != track.trackKey {
-            if trackChanged {
+            if trackChanged && (!settings.enabled || !settings.fadeEnabled || !track.isEligibleForChorus) {
                 restoreVolumeIfFading()
             }
             await beginResolution(for: track, forceRefresh: false)
@@ -261,19 +298,44 @@ final class ChorusController: ObservableObject {
 
         guard track.isEligibleForChorus else {
             currentWindow = nil
+            restoreVolumeIfFading()
             return
         }
 
-        let activeWindow = currentWindow.map { settings.effectiveWindow(from: $0, trackDuration: track.duration) }
-        let action = stateMachine.tick(
-            track: track,
-            window: activeWindow,
-            isResolving: isResolvingWindow,
-            settings: settings,
-            now: Date().timeIntervalSince1970
-        )
+        // Only advance the cruise state machine when Music actually reported `.playing`;
+        // during a debounced transient `.paused` blip, wait cleanly so we don't fire premature seeks.
+        if isRawPlaying {
+            let activeWindow = currentWindow.map { settings.effectiveWindow(from: $0, trackDuration: track.duration) }
+            let action = stateMachine.tick(
+                track: track,
+                window: activeWindow,
+                isResolving: isResolvingWindow,
+                settings: settings,
+                now: Date().timeIntervalSince1970
+            )
 
-        await perform(action: action, for: track)
+            await perform(action: action, for: track)
+
+            // If we carried a faded-down volume across `nextTrack` and the new track did not trigger a seek
+            // (e.g. already inside chorus or cruise paused), restore volume smoothly.
+            let isFadingOut: Bool
+            if case .fadingOut = stateMachine.endActionState {
+                isFadingOut = true
+            } else {
+                isFadingOut = false
+            }
+            if case .none = action,
+               !isResolvingWindow,
+               !isFadingOut,
+               savedVolumeBeforeFade != nil,
+               fadeTask == nil {
+                if settings.fadeEnabled {
+                    startFadeIn(duration: 0.45)
+                } else {
+                    restoreVolumeIfFading()
+                }
+            }
+        }
 
         if settings.prefetchCount > 0 && prefetchedForTrackKey != track.trackKey {
             prefetchedForTrackKey = track.trackKey
@@ -327,7 +389,8 @@ final class ChorusController: ObservableObject {
         prefetchTask?.cancel()
         let anchorKey = track.trackKey
         prefetchTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 500_000_000)
+            // Wait until chorus jump & fade-in settle so playlist Apple Events never contend with seeking.
+            try? await Task.sleep(nanoseconds: 2_500_000_000)
             guard !Task.isCancelled, let self else { return }
 
             let upcoming = await self.bridge.fetchUpcomingTracks(limit: count)
@@ -392,6 +455,7 @@ final class ChorusController: ObservableObject {
             return
 
         case .seek(let target, let fadeIn):
+            stabilizer.notePlaybackAction(at: Date().timeIntervalSince1970)
             if fadeIn {
                 await seekWithFadeIn(to: target)
             } else {
@@ -403,6 +467,8 @@ final class ChorusController: ObservableObject {
 
         case .executeEndAction(let endAction):
             fadeTask?.cancel()
+            fadeTask = nil
+            stabilizer.notePlaybackAction(at: Date().timeIntervalSince1970)
             switch endAction {
             case .loopTo(let start):
                 try? await bridge.seek(to: start)
@@ -414,12 +480,14 @@ final class ChorusController: ObservableObject {
             case .nextTrack:
                 try? await bridge.nextTrack()
                 if settings.fadeEnabled {
-                    startFadeIn(duration: 0.55)
+                    // Let the incoming track's seekWithFadeIn take over smoothly; guard with a safety timer
+                    // so volume is always restored even if the next track never triggers a chorus jump.
+                    scheduleVolumeSafetyRestore(delaySeconds: 2.6)
                 } else {
                     restoreVolumeIfFading()
                 }
                 Task { @MainActor [weak self] in
-                    try? await Task.sleep(nanoseconds: 250_000_000)
+                    try? await Task.sleep(nanoseconds: 450_000_000)
                     await self?.refreshNow()
                 }
             }
@@ -428,6 +496,9 @@ final class ChorusController: ObservableObject {
 
     private func seekWithFadeIn(to target: Double) async {
         fadeTask?.cancel()
+        fadeTask = nil
+        volumeSafetyTask?.cancel()
+        volumeSafetyTask = nil
         if savedVolumeBeforeFade == nil {
             if let cached = lastKnownVolume {
                 savedVolumeBeforeFade = cached
@@ -443,11 +514,13 @@ final class ChorusController: ObservableObject {
 
         let entryVol = max(4, Int(Double(origVol) * 0.18))
         try? await bridge.seekAndSetVolume(to: target, volume: entryVol)
-        startFadeIn(duration: 0.60)
+        startFadeIn(duration: 0.60, initialDelayNs: 120_000_000)
     }
 
     private func startFadeOut(duration: Double) {
         fadeTask?.cancel()
+        volumeSafetyTask?.cancel()
+        volumeSafetyTask = nil
         fadeTask = Task { [weak self] in
             guard let self else { return }
             if self.savedVolumeBeforeFade == nil {
@@ -462,50 +535,75 @@ final class ChorusController: ObservableObject {
                 return
             }
 
-            let steps = 5
-            let stepDelayNs = UInt64(max(0.08, (duration * 0.85) / Double(steps)) * 1_000_000_000)
+            let steps = 4
+            let stepDelayNs = UInt64(max(0.10, (duration * 0.85) / Double(steps)) * 1_000_000_000)
             let floorVol = max(4, Int(Double(origVol) * 0.10))
+            var lastSent = origVol
 
             for step in 1...steps {
                 if Task.isCancelled { return }
                 let ratio = Double(step) / Double(steps)
                 let nextVol = Int(Double(origVol) - Double(origVol - floorVol) * ratio)
-                await self.bridge.setSoundVolume(nextVol)
-                try? await Task.sleep(nanoseconds: stepDelayNs)
-            }
-        }
-    }
-
-    private func startFadeIn(duration: Double) {
-        fadeTask?.cancel()
-        guard let origVol = savedVolumeBeforeFade else { return }
-        fadeTask = Task { [weak self] in
-            guard let self else { return }
-            let steps = 4
-            let stepDelayNs = UInt64(max(0.06, duration / Double(steps)) * 1_000_000_000)
-            let floorVol = max(4, Int(Double(origVol) * 0.15))
-
-            for step in 1...steps {
-                if Task.isCancelled {
-                    await self.bridge.setSoundVolume(origVol)
-                    self.savedVolumeBeforeFade = nil
-                    return
+                if nextVol != lastSent {
+                    await self.bridge.setSoundVolume(nextVol)
+                    lastSent = nextVol
                 }
-                let ratio = Double(step) / Double(steps)
-                let nextVol = Int(Double(floorVol) + Double(origVol - floorVol) * ratio)
-                await self.bridge.setSoundVolume(nextVol)
                 if step < steps {
                     try? await Task.sleep(nanoseconds: stepDelayNs)
                 }
             }
-            await self.bridge.setSoundVolume(origVol)
+        }
+    }
+
+    private func startFadeIn(duration: Double, initialDelayNs: UInt64 = 0) {
+        fadeTask?.cancel()
+        volumeSafetyTask?.cancel()
+        volumeSafetyTask = nil
+        guard let origVol = savedVolumeBeforeFade else { return }
+        fadeTask = Task { [weak self] in
+            guard let self else { return }
+            if initialDelayNs > 0 {
+                try? await Task.sleep(nanoseconds: initialDelayNs)
+                if Task.isCancelled { return }
+            }
+            let steps = 3
+            let stepDelayNs = UInt64(max(0.08, duration / Double(steps)) * 1_000_000_000)
+            let floorVol = max(4, Int(Double(origVol) * 0.18))
+            var lastSent = floorVol
+
+            for step in 1...steps {
+                if Task.isCancelled { return }
+                let ratio = Double(step) / Double(steps)
+                let nextVol = (step == steps) ? origVol : Int(Double(floorVol) + Double(origVol - floorVol) * ratio)
+                if nextVol != lastSent || step == steps {
+                    await self.bridge.setSoundVolume(nextVol)
+                    lastSent = nextVol
+                }
+                if step < steps {
+                    try? await Task.sleep(nanoseconds: stepDelayNs)
+                }
+            }
             self.savedVolumeBeforeFade = nil
+            self.fadeTask = nil
+        }
+    }
+
+    private func scheduleVolumeSafetyRestore(delaySeconds: Double) {
+        volumeSafetyTask?.cancel()
+        volumeSafetyTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delaySeconds * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            if self.savedVolumeBeforeFade != nil && self.fadeTask == nil {
+                self.startFadeIn(duration: 0.45)
+            }
         }
     }
 
     private func restoreVolumeIfFading() {
         fadeTask?.cancel()
         fadeTask = nil
+        volumeSafetyTask?.cancel()
+        volumeSafetyTask = nil
         guard let origVol = savedVolumeBeforeFade else { return }
         savedVolumeBeforeFade = nil
         Task {
@@ -522,6 +620,7 @@ final class ChorusController: ObservableObject {
 
     func toggleEnabled() {
         settings.enabled.toggle()
+        updateMenuBarIcon()
         persistSettings()
         if settings.enabled {
             stateMachine.resetForReenable()
@@ -657,9 +756,11 @@ final class ChorusController: ObservableObject {
             let targetWin = effectiveWindow
                 ?? settings.effectiveWindow(from: settings.estimateWindow(for: track.duration), trackDuration: track.duration)
             do {
+                stabilizer.notePlaybackAction(at: Date().timeIntervalSince1970)
                 try await bridge.seek(to: targetWin.start)
                 stateMachine.resetForManualJump()
                 showToast(l10n.toastJumped(TimeFormatting.format(targetWin.start)))
+                try? await Task.sleep(nanoseconds: 350_000_000)
                 await refreshNow()
             } catch {
                 showToast(l10n.toastJumpFailed(error.localizedDescription), isError: true)
@@ -670,7 +771,9 @@ final class ChorusController: ObservableObject {
     func seekDirectly(to seconds: Double) {
         Task {
             do {
+                stabilizer.notePlaybackAction(at: Date().timeIntervalSince1970)
                 try await bridge.seek(to: seconds)
+                try? await Task.sleep(nanoseconds: 350_000_000)
                 await refreshNow()
             } catch {
                 showToast(l10n.toastSeekFailed(error.localizedDescription), isError: true)

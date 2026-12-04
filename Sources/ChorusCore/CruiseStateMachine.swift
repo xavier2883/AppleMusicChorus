@@ -124,10 +124,10 @@ public struct CruiseStateMachine: Sendable {
         case .verifying(let target, let attempts, let lastAttemptAt):
             if track.position >= target - 2.0 {
                 jumpState = .done
-            } else if track.position < 4.0 && attempts < 4 && (now - lastAttemptAt) >= 0.55 {
+            } else if track.position < 4.0 && attempts < 3 && (now - lastAttemptAt) >= 0.95 {
                 jumpState = .verifying(target: target, attempts: attempts + 1, lastAttemptAt: now)
                 return .seek(to: target, fadeIn: false)
-            } else if (now - lastAttemptAt) >= 4.0 || attempts >= 4 {
+            } else if (now - lastAttemptAt) >= 4.5 || attempts >= 3 {
                 jumpState = .done
             } else {
                 return .none

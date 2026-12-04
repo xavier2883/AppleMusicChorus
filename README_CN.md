@@ -233,6 +233,7 @@ Sources/
 │   ├── ChorusStore.swift          # 原子写盘 JSON 存储、双键索引、旧版数据迁移
 │   ├── ChorusResolver.swift       # 6 级识别调度、并发去重与队列预缓存
 │   ├── CruiseStateMachine.swift   # 流媒体缓冲重试、淡出触发与单曲循环状态机
+│   ├── PlaybackSnapshotStabilizer.swift # 跳转/切歌保护窗、瞬时暂停与元数据防闪烁稳定器
 │   └── Resources/
 │       └── hot_chorus_seed.json   # 353 首实测校验热门曲目副歌数据（~19 KB）
 └── AppleMusicChorus/              # macOS SwiftUI MenuBarExtra 菜单栏应用

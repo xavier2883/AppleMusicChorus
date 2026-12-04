@@ -3,7 +3,7 @@ set -euo pipefail
 
 ROOT_DIR="$(cd "$(dirname "$0")/.." && pwd)"
 APP_NAME="AppleMusicChorus"
-VERSION="${VERSION:-1.2.0}"
+VERSION="${VERSION:-1.2.1}"
 BUILD_NUM="${BUILD_NUM:-1}"
 SIGN_IDENTITY="${SIGN_IDENTITY:--}"
 UNIVERSAL=false
@@ -15,7 +15,7 @@ for arg in "$@"; do
     --dmg) MAKE_DMG=true ;;
     -h|--help)
       echo "Usage: $0 [--universal] [--dmg]"
-      echo "Env:   VERSION=1.2.0 SIGN_IDENTITY='-' (or local Keychain cert name)"
+      echo "Env:   VERSION=1.2.1 SIGN_IDENTITY='-' (or local Keychain cert name)"
       exit 0
       ;;
     *)

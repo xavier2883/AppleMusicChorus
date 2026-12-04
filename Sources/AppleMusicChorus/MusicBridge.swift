@@ -56,18 +56,44 @@ final class MusicBridge: @unchecked Sendable {
         set sep to character id 30
         with timeout of 2 seconds
             tell application "Music"
-                set pState to player state as string
-                if pState is "stopped" then
+                set ps to player state
+                if ps is stopped then
+                    return "STOPPED"
+                end if
+                set pState to "stopped"
+                if ps is playing then
+                    set pState to "playing"
+                else if ps is paused then
+                    set pState to "paused"
+                else if ps is fast forwarding or ps is rewinding then
+                    set pState to "playing"
+                else
                     return "STOPPED"
                 end if
                 try
                     set t to current track
-                    set tid to persistent ID of t
-                    set tname to name of t
-                    set tartist to artist of t
+                    set tid to ""
+                    try
+                        set rawID to persistent ID of t
+                        if rawID is not missing value then set tid to (rawID as string)
+                    end try
+                    set tname to ""
+                    try
+                        set rawName to name of t
+                        if rawName is not missing value then set tname to (rawName as string)
+                    end try
+                    if tname is "" then
+                        return "ACTIVE_NO_META"
+                    end if
+                    set tartist to ""
+                    try
+                        set rawArtist to artist of t
+                        if rawArtist is not missing value then set tartist to (rawArtist as string)
+                    end try
                     set talbum to ""
                     try
-                        set talbum to album of t
+                        set rawAlbum to album of t
+                        if rawAlbum is not missing value then set talbum to (rawAlbum as string)
                     end try
                     set tdur to 0
                     try
@@ -89,7 +115,7 @@ final class MusicBridge: @unchecked Sendable {
                     end try
                     return pState & sep & tid & sep & tname & sep & tartist & sep & talbum & sep & (tdur as string) & sep & (ppos as string) & sep & (svol as string) & sep & (tfav as string)
                 on error
-                    return "NO_TRACK"
+                    return "ACTIVE_NO_META"
                 end try
             end tell
         end timeout
@@ -104,10 +130,10 @@ final class MusicBridge: @unchecked Sendable {
             return .transientFailure
         }
 
-        if out.isEmpty {
+        if out.isEmpty || out == "ACTIVE_NO_META" {
             return .transientFailure
         }
-        if out == "STOPPED" || out == "NO_TRACK" {
+        if out == "STOPPED" {
             return .stoppedOrNoTrack
         }
 
