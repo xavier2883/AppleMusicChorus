@@ -45,12 +45,21 @@ final class MusicBridge: @unchecked Sendable {
         ProcessInfo.processInfo.operatingSystemVersion.majorVersion >= 14 ? "favorited" : "loved"
     }()
 
-    var isMusicRunning: Bool {
-        !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
+    /// AppKit's `NSWorkspace.runningApplications` / `NSRunningApplication.runningApplications(withBundleIdentifier:)`
+    /// MUST be queried on the main thread; calling them from Swift Concurrency's background pool
+    /// sporadically returns `[]` even while Music.app is actively playing!
+    @MainActor
+    static func isMusicRunningOnMain() -> Bool {
+        if NSWorkspace.shared.runningApplications.contains(where: {
+            $0.bundleIdentifier == "com.apple.Music" && !$0.isTerminated
+        }) {
+            return true
+        }
+        return !NSRunningApplication.runningApplications(withBundleIdentifier: "com.apple.Music").isEmpty
     }
 
     func fetchPlayerSnapshot() async throws -> SnapshotResult {
-        guard isMusicRunning else { return .musicNotRunning }
+        guard await Self.isMusicRunningOnMain() else { return .musicNotRunning }
 
         let script = """
         set sep to character id 30
@@ -113,7 +122,11 @@ final class MusicBridge: @unchecked Sendable {
                     try
                         set tfav to \(favoriteProp) of t
                     end try
-                    return pState & sep & tid & sep & tname & sep & tartist & sep & talbum & sep & (tdur as string) & sep & (ppos as string) & sep & (svol as string) & sep & (tfav as string)
+                    set trepOne to false
+                    try
+                        if song repeat is one then set trepOne to true
+                    end try
+                    return pState & sep & tid & sep & tname & sep & tartist & sep & talbum & sep & (tdur as string) & sep & (ppos as string) & sep & (svol as string) & sep & (tfav as string) & sep & (trepOne as string)
                 on error
                     return "ACTIVE_NO_META"
                 end try
@@ -138,7 +151,7 @@ final class MusicBridge: @unchecked Sendable {
         }
 
         let parts = out.components(separatedBy: "\u{001E}")
-        guard parts.count == 9 else {
+        guard parts.count == 10 else {
             return .transientFailure
         }
 
@@ -154,6 +167,7 @@ final class MusicBridge: @unchecked Sendable {
         let rawVol = Int(parts[7].trimmingCharacters(in: .whitespacesAndNewlines))
         let soundVolume = (rawVol != nil && rawVol! >= 0) ? rawVol : nil
         let isFavorited = parts[8].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
+        let isRepeatOne = parts[9].trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == "true"
 
         let track = TrackInfo(
             persistentID: parts[1],
@@ -163,27 +177,29 @@ final class MusicBridge: @unchecked Sendable {
             duration: duration,
             position: position,
             state: state,
-            isFavorited: isFavorited
+            isFavorited: isFavorited,
+            isRepeatOne: isRepeatOne
         )
         return .track(PlayerSnapshot(track: track, soundVolume: soundVolume))
     }
 
     /// Reads the next `limit` tracks in the current Apple Music playlist via O(1) indexed access.
     func fetchUpcomingTracks(limit: Int) async -> [TrackInfo] {
-        guard isMusicRunning, limit > 0 else { return [] }
+        guard await Self.isMusicRunningOnMain(), limit > 0 else { return [] }
         let safeLimit = min(max(1, limit), 30)
 
         let script = """
         set sep to character id 30
         set lineSep to character id 31
-        with timeout of 3 seconds
+        with timeout of 2 seconds
             tell application "Music"
                 try
                     set pl to current playlist
-                    set curT to current track
-                    set curIdx to index of curT
                     set totalCount to count of tracks of pl
                     if totalCount <= 1 then return ""
+                    set curT to current track
+                    set curIdx to index of curT
+                    if curIdx < 1 or curIdx > totalCount then return ""
                     set repMode to ""
                     try
                         set repMode to (song repeat as string)
@@ -225,7 +241,7 @@ final class MusicBridge: @unchecked Sendable {
         end timeout
         """
 
-        guard let out = try? await runSerialized(script, timeout: 3.5), !out.isEmpty else {
+        guard let out = try? await runSerialized(script, timeout: 2.5), !out.isEmpty else {
             return []
         }
 
@@ -252,7 +268,7 @@ final class MusicBridge: @unchecked Sendable {
     }
 
     func seekAndSetVolume(to seconds: Double, volume: Int?) async throws {
-        guard isMusicRunning else { throw MusicBridgeError.notRunning }
+        guard await Self.isMusicRunningOnMain() else { throw MusicBridgeError.notRunning }
         let formatted = String(format: "%.2f", max(0.0, seconds))
         let script: String
         if let volume {
@@ -276,7 +292,7 @@ final class MusicBridge: @unchecked Sendable {
     }
 
     func nextTrack() async throws {
-        guard isMusicRunning else { throw MusicBridgeError.notRunning }
+        guard await Self.isMusicRunningOnMain() else { throw MusicBridgeError.notRunning }
         let script = """
         with timeout of 2 seconds
             tell application "Music" to next track
@@ -287,7 +303,7 @@ final class MusicBridge: @unchecked Sendable {
 
     /// Toggles the current track's Favorite (喜爱歌曲) status in Apple Music and returns the new state.
     func toggleFavorite() async throws -> Bool {
-        guard isMusicRunning else { throw MusicBridgeError.notRunning }
+        guard await Self.isMusicRunningOnMain() else { throw MusicBridgeError.notRunning }
         let script = """
         with timeout of 3 seconds
             tell application "Music"
@@ -320,7 +336,7 @@ final class MusicBridge: @unchecked Sendable {
     }
 
     func getSoundVolume() async -> Int? {
-        guard isMusicRunning else { return nil }
+        guard await Self.isMusicRunningOnMain() else { return nil }
         let script = """
         with timeout of 2 seconds
             tell application "Music" to get sound volume
@@ -331,7 +347,7 @@ final class MusicBridge: @unchecked Sendable {
     }
 
     func setSoundVolume(_ value: Int) async {
-        guard isMusicRunning else { return }
+        guard await Self.isMusicRunningOnMain() else { return }
         let clamped = max(0, min(100, value))
         let script = """
         with timeout of 2 seconds
@@ -341,8 +357,9 @@ final class MusicBridge: @unchecked Sendable {
         _ = try? await runSerialized(script, timeout: 2.0)
     }
 
+    @MainActor
     func setSoundVolumeSync(_ value: Int) {
-        guard isMusicRunning else { return }
+        guard Self.isMusicRunningOnMain() else { return }
         let clamped = max(0, min(100, value))
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
@@ -352,7 +369,7 @@ final class MusicBridge: @unchecked Sendable {
     }
 
     func setTrackBoundsInLibrary(start: Double, finish: Double) async throws {
-        guard isMusicRunning else { throw MusicBridgeError.notRunning }
+        guard await Self.isMusicRunningOnMain() else { throw MusicBridgeError.notRunning }
         let s = String(format: "%.2f", max(0.0, start))
         let e = String(format: "%.2f", max(0.0, finish))
         let script = """
@@ -368,7 +385,7 @@ final class MusicBridge: @unchecked Sendable {
     }
 
     func resetTrackBoundsInLibrary() async throws -> Double {
-        guard isMusicRunning else { throw MusicBridgeError.notRunning }
+        guard await Self.isMusicRunningOnMain() else { throw MusicBridgeError.notRunning }
         let script = """
         with timeout of 3 seconds
             tell application "Music"

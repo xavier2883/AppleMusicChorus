@@ -45,6 +45,9 @@ struct L10n {
     var markEnd: String { zh ? "设终点" : "End" }
     var markEndTooltip: String { zh ? "将当前播放位置设为副歌终点" : "Set current position as chorus end" }
     var loopOnTooltip: String { zh ? "已开启单曲循环副歌" : "Chorus loop enabled" }
+    var loopFollowingAppleMusicTooltip: String {
+        zh ? "已跟随 Apple Music 单曲循环（自动循环副歌）" : "Following Apple Music Repeat One (looping chorus)"
+    }
     var loopOffTooltip: String { zh ? "单曲循环当前副歌" : "Loop current chorus" }
     var favoriteAddTooltip: String { zh ? "添加到 Apple Music「喜爱歌曲」" : "Add to Apple Music Favorite Songs" }
     var favoriteRemoveTooltip: String { zh ? "从「喜爱歌曲」中移除" : "Remove from Favorite Songs" }

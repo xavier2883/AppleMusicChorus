@@ -311,6 +311,8 @@ struct MenuBarContentView: View {
             .controlSize(.small)
             .help(tooltipWithShortcut(t.markEndTooltip, action: .markEnd))
 
+            let isAppleMusicRepeatOne = controller.currentTrack?.isRepeatOne == true
+            let isLoopHighlighted = controller.settings.loopChorus || isAppleMusicRepeatOne
             Button {
                 controller.toggleLoop()
             } label: {
@@ -318,9 +320,13 @@ struct MenuBarContentView: View {
                     .font(.system(size: 11, weight: .semibold))
             }
             .buttonStyle(.bordered)
-            .tint(controller.settings.loopChorus ? .accentColor : nil)
+            .tint(isLoopHighlighted ? .accentColor : nil)
             .controlSize(.small)
-            .help(controller.settings.loopChorus ? t.loopOnTooltip : t.loopOffTooltip)
+            .help(
+                controller.settings.loopChorus
+                    ? t.loopOnTooltip
+                    : (isAppleMusicRepeatOne ? t.loopFollowingAppleMusicTooltip : t.loopOffTooltip)
+            )
         }
     }
 

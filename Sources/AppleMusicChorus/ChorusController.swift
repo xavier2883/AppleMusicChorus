@@ -68,6 +68,8 @@ final class ChorusController: ObservableObject {
 
     /// Deterministic anti-flicker stabilizer for seek/skip buffering & metadata glitches.
     private var stabilizer = PlaybackSnapshotStabilizer()
+    private var consecutivePermissionDenied = 0
+    private var lastLoggedStateTag: String = ""
 
     private var lastKnownVolume: Int?
     private var savedVolumeBeforeFade: Int?
@@ -78,6 +80,7 @@ final class ChorusController: ObservableObject {
     private final class ObserverBag: @unchecked Sendable {
         var distributedObserver: NSObjectProtocol?
         var terminateObserver: NSObjectProtocol?
+        var musicQuitObserver: NSObjectProtocol?
 
         deinit {
             if let obs = distributedObserver {
@@ -85,6 +88,9 @@ final class ChorusController: ObservableObject {
             }
             if let obs = terminateObserver {
                 NotificationCenter.default.removeObserver(obs)
+            }
+            if let obs = musicQuitObserver {
+                NSWorkspace.shared.notificationCenter.removeObserver(obs)
             }
         }
     }
@@ -94,7 +100,14 @@ final class ChorusController: ObservableObject {
         self.resolver = ChorusResolver(store: store)
 
         Task {
-            self.settings = await store.getSettings()
+            // Always enable Chorus Cruise on every app launch so users never open the app
+            // after a previous pause and mistakenly think chorus jumping stopped working.
+            var loaded = await store.getSettings()
+            if !loaded.enabled {
+                loaded.enabled = true
+                await store.updateSettings(loaded)
+            }
+            self.settings = loaded
             self.cacheStats = await store.stats()
             self.hotSeedCount = await resolver.seedCount
             self.updateMenuBarIcon()
@@ -136,11 +149,30 @@ final class ChorusController: ObservableObject {
             object: nil,
             queue: .main
         ) { [weak self] note in
-            let stateStr = (note.userInfo?["Player State"] as? String)?.lowercased() ?? ""
+            let info = note.userInfo
+            let stateStr = (info?["Player State"] as? String)?.lowercased() ?? ""
+            let notifName = info?["Name"] as? String
+            let notifArtist = info?["Artist"] as? String
+            let notifAlbum = info?["Album"] as? String
+            let totalTimeMs: Double? = {
+                if let n = info?["Total Time"] as? NSNumber { return n.doubleValue }
+                if let d = info?["Total Time"] as? Double { return d }
+                if let i = info?["Total Time"] as? Int { return Double(i) }
+                return nil
+            }()
+            let durSec = totalTimeMs.map { $0 / 1000.0 }
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 let now = Date().timeIntervalSince1970
-                self.stabilizer.noteDistributedNotification(playerState: stateStr, at: now)
+                DiagnosticLogger.shared.log("NOTIF state=\(stateStr) name=\(notifName ?? "-") dur=\(durSec.map { String(format: "%.1f", $0) } ?? "-")")
+                self.stabilizer.noteDistributedNotification(
+                    playerState: stateStr,
+                    name: notifName,
+                    artist: notifArtist,
+                    album: notifAlbum,
+                    durationSeconds: durSec,
+                    at: now
+                )
                 if stateStr == "stopped" {
                     // During seek / skip buffering, Apple Music routinely broadcasts a spurious "Stopped"
                     // notification; ignore it and let the regular poll timer verify calmly.
@@ -165,6 +197,20 @@ final class ChorusController: ObservableObject {
                     self.bridge.setSoundVolumeSync(vol)
                     self.savedVolumeBeforeFade = nil
                 }
+            }
+        }
+
+        observers.musicQuitObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didTerminateApplicationNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] note in
+            let app = note.userInfo?[NSWorkspace.applicationUserInfoKey] as? NSRunningApplication
+            guard app?.bundleIdentifier == "com.apple.Music" else { return }
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.clearActiveTrackState(reason: "workspace.musicTerminated")
+                self.scheduleTimer(interval: 3.0)
             }
         }
 
@@ -199,11 +245,16 @@ final class ChorusController: ObservableObject {
         let result: SnapshotResult
         do {
             result = try await bridge.fetchPlayerSnapshot()
+            consecutivePermissionDenied = 0
             if permissionDenied { permissionDenied = false }
-        } catch MusicBridgeError.permissionDenied {
-            permissionDenied = true
-            clearActiveTrackState()
-            scheduleTimer(interval: 4.0)
+        } catch MusicBridgeError.permissionDenied(let msg) {
+            consecutivePermissionDenied += 1
+            DiagnosticLogger.shared.log("PERM_DENIED count=\(consecutivePermissionDenied) msg=\(msg)")
+            if currentTrack == nil || consecutivePermissionDenied >= 2 {
+                permissionDenied = true
+                clearActiveTrackState(reason: "permissionDenied")
+            }
+            scheduleTimer(interval: 3.0)
             return
         } catch {
             // Keep current UI intact on unexpected error
@@ -214,23 +265,33 @@ final class ChorusController: ObservableObject {
         let now = Date().timeIntervalSince1970
         let rawObservation: RawPlayerObservation
         var soundVolume: Int?
+        let rawTag: String
 
         switch result {
         case .musicNotRunning:
             rawObservation = .musicNotRunning
+            rawTag = "musicNotRunning"
         case .transientFailure:
             rawObservation = .transientFailure
+            rawTag = "transientFailure"
         case .stoppedOrNoTrack:
             rawObservation = .stopped
+            rawTag = "stoppedOrNoTrack"
         case .track(let snapshot):
             rawObservation = .track(snapshot.track)
             soundVolume = snapshot.soundVolume
+            rawTag = "track:\(snapshot.track.state.rawValue):\(snapshot.track.name):dur=\(Int(snapshot.track.duration))"
+        }
+
+        if rawTag != lastLoggedStateTag {
+            lastLoggedStateTag = rawTag
+            DiagnosticLogger.shared.log("RAW \(rawTag)")
         }
 
         switch stabilizer.process(rawObservation, at: now) {
         case .clearActiveTrack(let interval):
             if currentTrack != nil {
-                clearActiveTrackState()
+                clearActiveTrackState(reason: "stabilizer.clear(\(rawTag))")
             }
             scheduleTimer(interval: interval)
 
@@ -254,7 +315,8 @@ final class ChorusController: ObservableObject {
         )
     }
 
-    private func clearActiveTrackState() {
+    private func clearActiveTrackState(reason: String = "unknown") {
+        DiagnosticLogger.shared.log("CLEAR_ACTIVE_TRACK reason=\(reason) prev=\(currentTrack?.name ?? "nil")")
         stabilizer.reset()
         currentTrack = nil
         currentWindow = nil
@@ -455,6 +517,7 @@ final class ChorusController: ObservableObject {
             return
 
         case .seek(let target, let fadeIn):
+            DiagnosticLogger.shared.log("ACTION seek target=\(String(format: "%.2f", target)) fadeIn=\(fadeIn) track=\(track.name)")
             stabilizer.notePlaybackAction(at: Date().timeIntervalSince1970)
             if fadeIn {
                 await seekWithFadeIn(to: target)
@@ -466,6 +529,7 @@ final class ChorusController: ObservableObject {
             startFadeOut(duration: settings.fadeDuration)
 
         case .executeEndAction(let endAction):
+            DiagnosticLogger.shared.log("ACTION end=\(endAction) track=\(track.name)")
             fadeTask?.cancel()
             fadeTask = nil
             stabilizer.notePlaybackAction(at: Date().timeIntervalSince1970)
@@ -552,6 +616,7 @@ final class ChorusController: ObservableObject {
                     try? await Task.sleep(nanoseconds: stepDelayNs)
                 }
             }
+            self.fadeTask = nil
         }
     }
 
