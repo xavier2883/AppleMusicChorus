@@ -569,29 +569,109 @@ struct ChorusCoreTests {
         )
         #expect(st.process(.track(userPaused), at: 210.1) == .track(userPaused, isRawPlaying: false))
 
-        // Sustained real stop outside transition clears only after >= 6 polls & >= 5.0s
-        for i in 0..<5 {
-            let r = st.process(.stopped, at: 220.0 + Double(i) * 1.0)
+        // Sustained real stop outside transition clears only after >= 10 polls & >= 10.0s
+        for i in 0..<9 {
+            let r = st.process(.stopped, at: 220.0 + Double(i) * 1.1)
             if case .holdCurrent = r {
                 // Expected while confirming stop
             } else {
                 Issue.record("Cleared too early on poll \(i): \(r)")
             }
         }
-        let cleared = st.process(.stopped, at: 225.2)
+        let cleared = st.process(.stopped, at: 230.5)
         if case .clearActiveTrack = cleared {
             #expect(st.lastStableTrack == nil)
         } else {
             Issue.record("Expected clearActiveTrack after sustained stop, got \(cleared)")
         }
 
-        // Music.app quit clears immediately
-        _ = st.process(.track(playing), at: 230.0)
-        let quitRes = st.process(.musicNotRunning, at: 231.0)
-        if case .clearActiveTrack = quitRes {
+        // Brand-new streaming track whose first poll reports duration == 0 backfills duration from notification hint
+        st.noteDistributedNotification(
+            playerState: "Playing",
+            name: "Call of Silence",
+            artist: "Hiroyuki Sawano",
+            album: "OST",
+            durationSeconds: 161.0,
+            at: 240.0
+        )
+        let brandNewZeroDur = TrackInfo(
+            persistentID: "NEW_STREAM",
+            name: "Call of Silence",
+            artist: "",
+            album: "",
+            duration: 0.0,
+            position: 0.5,
+            state: .playing
+        )
+        let hinted = st.process(.track(brandNewZeroDur), at: 240.4)
+        if case .track(let stabilized, let isRawPlaying) = hinted {
+            #expect(isRawPlaying)
+            #expect(stabilized.duration == 161.0)
+            #expect(stabilized.artist == "Hiroyuki Sawano")
+            #expect(stabilized.isEligibleForChorus)
+        } else {
+            Issue.record("Expected notification-hinted track, got \(hinted)")
+        }
+
+        // Single sporadic musicNotRunning glitch holds current track; second consecutive confirms quit
+        _ = st.process(.track(playing), at: 250.0)
+        let glitchNotRunning = st.process(.musicNotRunning, at: 251.0)
+        if case .holdCurrent = glitchNotRunning {
+            #expect(st.lastStableTrack != nil)
+        } else {
+            Issue.record("Expected holdCurrent on single transient musicNotRunning, got \(glitchNotRunning)")
+        }
+        let confirmedQuit = st.process(.musicNotRunning, at: 251.5)
+        if case .clearActiveTrack = confirmedQuit {
             #expect(st.lastStableTrack == nil)
         } else {
-            Issue.record("Expected immediate clear on musicNotRunning, got \(quitRes)")
+            Issue.record("Expected clearActiveTrack on 2nd consecutive musicNotRunning, got \(confirmedQuit)")
+        }
+    }
+
+    @Test("State machine follows Apple Music Repeat One by looping chorus instead of skipping to next track")
+    func stateMachineHonorsAppleMusicRepeatOne() {
+        var sm = CruiseStateMachine()
+        let settingsNoFade = ChorusSettings(enabled: true, loopChorus: false, fadeEnabled: false)
+        let win = ChorusWindow(start: 60.0, end: 95.0, source: .netease)
+
+        func makeTrack(pos: Double, repeatOne: Bool) -> TrackInfo {
+            TrackInfo(
+                persistentID: "R1_TRACK",
+                name: "十年",
+                artist: "陈奕迅",
+                duration: 205.0,
+                position: pos,
+                state: .playing,
+                isRepeatOne: repeatOne
+            )
+        }
+
+        // Initial jump to chorus start
+        #expect(sm.tick(track: makeTrack(pos: 1.0, repeatOne: true), window: win, isResolving: false, settings: settingsNoFade, now: 10.0) == .seek(to: 60.0, fadeIn: false))
+        #expect(sm.tick(track: makeTrack(pos: 60.5, repeatOne: true), window: win, isResolving: false, settings: settingsNoFade, now: 11.0) == .none)
+
+        // Reaching chorus end with Apple Music Repeat One ON -> loops to chorus start (NOT nextTrack!)
+        #expect(sm.tick(track: makeTrack(pos: 95.2, repeatOne: true), window: win, isResolving: false, settings: settingsNoFade, now: 45.0) == .executeEndAction(.loopTo(60.0)))
+        #expect(sm.consecutiveEndTriggers == 0)
+
+        // Second loop also cleanly loops without ever exhausting
+        #expect(sm.tick(track: makeTrack(pos: 60.4, repeatOne: true), window: win, isResolving: false, settings: settingsNoFade, now: 47.0) == .none)
+        #expect(sm.tick(track: makeTrack(pos: 95.3, repeatOne: true), window: win, isResolving: false, settings: settingsNoFade, now: 82.0) == .executeEndAction(.loopTo(60.0)))
+
+        // Turning OFF Apple Music Repeat One immediately restores advancing to next track
+        #expect(sm.tick(track: makeTrack(pos: 60.4, repeatOne: false), window: win, isResolving: false, settings: settingsNoFade, now: 84.0) == .none)
+        #expect(sm.tick(track: makeTrack(pos: 95.3, repeatOne: false), window: win, isResolving: false, settings: settingsNoFade, now: 119.0) == .executeEndAction(.nextTrack))
+
+        // Verify PlaybackSnapshotStabilizer preserves isRepeatOne across metadata glitches
+        var st = PlaybackSnapshotStabilizer()
+        _ = st.process(.track(makeTrack(pos: 65.0, repeatOne: true)), at: 300.0)
+        let glitch = TrackInfo(persistentID: "", name: "十年", artist: "陈奕迅", duration: 0.0, position: 66.0, state: .playing, isRepeatOne: true)
+        if case .track(let stabilized, _) = st.process(.track(glitch), at: 300.7) {
+            #expect(stabilized.isRepeatOne)
+            #expect(stabilized.duration == 205.0)
+        } else {
+            Issue.record("Expected stabilized track preserving isRepeatOne")
         }
     }
 }
