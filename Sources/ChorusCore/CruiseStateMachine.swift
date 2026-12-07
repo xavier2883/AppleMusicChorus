@@ -138,6 +138,8 @@ public struct CruiseStateMachine: Sendable {
         }
 
         // 5. End-of-chorus phase
+        let shouldLoop = settings.loopChorus || track.isRepeatOne
+
         if case .cooldown(let until) = endActionState {
             if now < until {
                 return .none
@@ -146,17 +148,22 @@ public struct CruiseStateMachine: Sendable {
         }
 
         if endActionState == .exhausted {
-            return .none
+            if shouldLoop {
+                endActionState = .idle
+                consecutiveEndTriggers = 0
+            } else {
+                return .none
+            }
         }
 
-        let endAction: EndAction = settings.loopChorus ? .loopTo(w.start) : .nextTrack
+        let endAction: EndAction = shouldLoop ? .loopTo(w.start) : .nextTrack
 
         if settings.fadeEnabled && settings.fadeDuration >= 0.4 {
             let fadeTrigger = max(w.start + 3.0, w.end - settings.fadeDuration)
             switch endActionState {
             case .idle:
                 if track.position >= fadeTrigger {
-                    if !settings.loopChorus && consecutiveEndTriggers >= 2 {
+                    if !shouldLoop && consecutiveEndTriggers >= 2 {
                         endActionState = .exhausted
                         return .none
                     }
@@ -166,9 +173,9 @@ public struct CruiseStateMachine: Sendable {
 
             case .fadingOut(let startedAt):
                 if track.position >= w.end || (now - startedAt) >= settings.fadeDuration + 0.25 {
-                    let cooldown = settings.loopChorus ? 1.5 : 2.2
+                    let cooldown = shouldLoop ? 1.5 : 2.2
                     endActionState = .cooldown(until: now + cooldown)
-                    if !settings.loopChorus {
+                    if !shouldLoop {
                         consecutiveEndTriggers += 1
                     }
                     return .executeEndAction(endAction)
@@ -179,13 +186,13 @@ public struct CruiseStateMachine: Sendable {
             }
         } else {
             if track.position >= w.end {
-                if !settings.loopChorus && consecutiveEndTriggers >= 2 {
+                if !shouldLoop && consecutiveEndTriggers >= 2 {
                     endActionState = .exhausted
                     return .none
                 }
-                let cooldown = settings.loopChorus ? 1.5 : 2.2
+                let cooldown = shouldLoop ? 1.5 : 2.2
                 endActionState = .cooldown(until: now + cooldown)
-                if !settings.loopChorus {
+                if !shouldLoop {
                     consecutiveEndTriggers += 1
                 }
                 return .executeEndAction(endAction)

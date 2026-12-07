@@ -160,6 +160,8 @@ public struct TrackInfo: Sendable, Equatable {
     public let position: Double
     public let state: PlayerState
     public let isFavorited: Bool
+    /// Mirrors Apple Music's own `song repeat == one` (Single Repeat) setting.
+    public let isRepeatOne: Bool
 
     public init(
         persistentID: String,
@@ -169,7 +171,8 @@ public struct TrackInfo: Sendable, Equatable {
         duration: Double,
         position: Double,
         state: PlayerState,
-        isFavorited: Bool = false
+        isFavorited: Bool = false,
+        isRepeatOne: Bool = false
     ) {
         self.persistentID = persistentID
         self.name = name
@@ -179,6 +182,7 @@ public struct TrackInfo: Sendable, Equatable {
         self.position = position
         self.state = state
         self.isFavorited = isFavorited
+        self.isRepeatOne = isRepeatOne
     }
 
     public func withFavorited(_ favorited: Bool) -> TrackInfo {
@@ -190,7 +194,8 @@ public struct TrackInfo: Sendable, Equatable {
             duration: duration,
             position: position,
             state: state,
-            isFavorited: favorited
+            isFavorited: favorited,
+            isRepeatOne: isRepeatOne
         )
     }
 

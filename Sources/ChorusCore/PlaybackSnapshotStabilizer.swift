@@ -22,12 +22,31 @@ public enum StabilizedPlaybackUpdate: Sendable, Equatable {
 /// Deterministic anti-flicker stabilizer for macOS Apple Music playback snapshots.
 ///
 /// Apple Music frequently emits transient `stopped`, `paused`, `duration = 0`, or `-1728` metadata errors
-/// for 0.5–5+ seconds right when seeking to a chorus (`set player position`) or skipping tracks (`next track`).
+/// for several seconds when seeking to a chorus (`set player position`), skipping tracks (`next track`),
+/// or switching between online streaming `URL track` items.
 /// This stabilizer absorbs those transition glitches so the menu bar icon and popover never flash between
 /// "Playing" and "No track detected" and never prematurely reset `CruiseStateMachine`.
 public struct PlaybackSnapshotStabilizer: Sendable {
-    public private(set) var lastStableTrack: TrackInfo?
+    public struct NotificationTrackHint: Sendable, Equatable {
+        public let name: String
+        public let artist: String
+        public let album: String
+        public let duration: Double
+        public let receivedAt: TimeInterval
 
+        public init(name: String, artist: String, album: String, duration: Double, receivedAt: TimeInterval) {
+            self.name = name
+            self.artist = artist
+            self.album = album
+            self.duration = duration
+            self.receivedAt = receivedAt
+        }
+    }
+
+    public private(set) var lastStableTrack: TrackInfo?
+    private var latestNotificationHint: NotificationTrackHint?
+
+    private var consecutiveNotRunningCount: Int = 0
     private var consecutiveStoppedCount: Int = 0
     private var firstStoppedAt: TimeInterval?
     private var consecutivePausedCount: Int = 0
@@ -44,12 +63,12 @@ public struct PlaybackSnapshotStabilizer: Sendable {
     public let playingNotificationHoldDuration: TimeInterval
 
     public init(
-        transitionGraceDuration: TimeInterval = 8.0,
-        stopClearMinCount: Int = 6,
-        stopClearMinElapsed: TimeInterval = 5.0,
+        transitionGraceDuration: TimeInterval = 10.0,
+        stopClearMinCount: Int = 10,
+        stopClearMinElapsed: TimeInterval = 10.0,
         pauseDebounceDuringTransition: TimeInterval = 3.5,
         pauseDebounceNormal: TimeInterval = 1.4,
-        playingNotificationHoldDuration: TimeInterval = 4.0
+        playingNotificationHoldDuration: TimeInterval = 6.0
     ) {
         self.transitionGraceDuration = transitionGraceDuration
         self.stopClearMinCount = stopClearMinCount
@@ -68,8 +87,32 @@ public struct PlaybackSnapshotStabilizer: Sendable {
         firstPausedAt = nil
     }
 
-    /// Record a `com.apple.Music.playerInfo` distributed notification state.
-    public mutating func noteDistributedNotification(playerState: String, at now: TimeInterval) {
+    /// Record a `com.apple.Music.playerInfo` distributed notification state (and optional track metadata).
+    public mutating func noteDistributedNotification(
+        playerState: String,
+        name: String? = nil,
+        artist: String? = nil,
+        album: String? = nil,
+        durationSeconds: Double? = nil,
+        at now: TimeInterval
+    ) {
+        if let name, !name.isEmpty {
+            let dur = durationSeconds ?? 0
+            latestNotificationHint = NotificationTrackHint(
+                name: name,
+                artist: artist ?? "",
+                album: album ?? "",
+                duration: dur,
+                receivedAt: now
+            )
+            // If this is a brand-new track switching in Apple Music (even triggered manually by user),
+            // open the transition grace window so slow online buffering never flashes "No track".
+            if let prev = lastStableTrack,
+               TextNormalizer.normalize(name) != TextNormalizer.normalize(prev.name) {
+                lastPlaybackActionAt = max(lastPlaybackActionAt, now)
+            }
+        }
+
         switch playerState.lowercased() {
         case "playing":
             lastPlayingNotificationAt = now
@@ -84,7 +127,7 @@ public struct PlaybackSnapshotStabilizer: Sendable {
         }
     }
 
-    /// Whether a `"Stopped"` distributed notification should be ignored because we just initiated
+    /// Whether a `"Stopped"` distributed notification should be ignored because we recently initiated
     /// a seek or track switch and Apple Music routinely broadcasts a spurious `"Stopped"` during buffering.
     public func shouldIgnoreStoppedNotification(at now: TimeInterval) -> Bool {
         (now - lastPlaybackActionAt) < transitionGraceDuration
@@ -92,6 +135,8 @@ public struct PlaybackSnapshotStabilizer: Sendable {
 
     public mutating func reset() {
         lastStableTrack = nil
+        latestNotificationHint = nil
+        consecutiveNotRunningCount = 0
         consecutiveStoppedCount = 0
         firstStoppedAt = nil
         consecutivePausedCount = 0
@@ -104,25 +149,37 @@ public struct PlaybackSnapshotStabilizer: Sendable {
 
         switch observation {
         case .musicNotRunning:
-            reset()
-            return .clearActiveTrack(pollInterval: 3.0)
+            guard lastStableTrack != nil else {
+                reset()
+                return .clearActiveTrack(pollInterval: 3.0)
+            }
+            // Require 2 consecutive not-running polls to shield against sporadic LaunchServices hiccups;
+            // genuine Music.app termination is handled immediately via NSWorkspace.didTerminateApplicationNotification.
+            consecutiveNotRunningCount += 1
+            if consecutiveNotRunningCount >= 2 {
+                reset()
+                return .clearActiveTrack(pollInterval: 3.0)
+            }
+            return .holdCurrent(pollInterval: 0.5)
 
         case .transientFailure:
+            consecutiveNotRunningCount = 0
             if inStopGrace || recentPlayingNotif {
                 consecutiveStoppedCount = 0
                 firstStoppedAt = nil
             }
-            let interval: TimeInterval = lastStableTrack?.state == .playing ? 0.55 : 2.0
+            let interval: TimeInterval = lastStableTrack?.state == .playing ? 0.65 : 2.0
             return .holdCurrent(pollInterval: interval)
 
         case .stopped:
+            consecutiveNotRunningCount = 0
             guard lastStableTrack != nil else {
                 return .clearActiveTrack(pollInterval: 2.5)
             }
             if inStopGrace || recentPlayingNotif {
                 consecutiveStoppedCount = 0
                 firstStoppedAt = nil
-                return .holdCurrent(pollInterval: 0.55)
+                return .holdCurrent(pollInterval: 0.65)
             }
             if firstStoppedAt == nil {
                 firstStoppedAt = now
@@ -133,13 +190,14 @@ public struct PlaybackSnapshotStabilizer: Sendable {
                 reset()
                 return .clearActiveTrack(pollInterval: 2.5)
             }
-            return .holdCurrent(pollInterval: 0.6)
+            return .holdCurrent(pollInterval: 0.75)
 
         case .track(let incoming):
+            consecutiveNotRunningCount = 0
             consecutiveStoppedCount = 0
             firstStoppedAt = nil
 
-            let normalizedTrack = stabilizeMetadata(incoming)
+            let normalizedTrack = stabilizeMetadata(incoming, at: now)
             let isRawPlaying = (normalizedTrack.state == .playing)
 
             if isRawPlaying {
@@ -163,7 +221,6 @@ public struct PlaybackSnapshotStabilizer: Sendable {
                     let pausedElapsed = now - (firstPausedAt ?? now)
                     let stillDebouncing: Bool
                     if inPauseTransition {
-                        // Even during a transition, honor sustained pause if user genuinely paused (>= 4 polls & >= 2.2s).
                         stillDebouncing = !(consecutivePausedCount >= 4 && pausedElapsed >= 2.2)
                     } else {
                         stillDebouncing = (consecutivePausedCount < 2 && pausedElapsed < pauseDebounceNormal)
@@ -178,7 +235,8 @@ public struct PlaybackSnapshotStabilizer: Sendable {
                             duration: normalizedTrack.duration,
                             position: normalizedTrack.position,
                             state: .playing,
-                            isFavorited: normalizedTrack.isFavorited
+                            isFavorited: normalizedTrack.isFavorited,
+                            isRepeatOne: normalizedTrack.isRepeatOne
                         )
                         lastStableTrack = heldAsPlaying
                         return .track(heldAsPlaying, isRawPlaying: false)
@@ -191,33 +249,60 @@ public struct PlaybackSnapshotStabilizer: Sendable {
         }
     }
 
-    private func stabilizeMetadata(_ incoming: TrackInfo) -> TrackInfo {
-        guard let prev = lastStableTrack else { return incoming }
+    private func stabilizeMetadata(_ incoming: TrackInfo, at now: TimeInterval) -> TrackInfo {
+        var stablePID = incoming.persistentID
+        var stableDuration = incoming.duration
+        var stableAlbum = incoming.album
+        var stableArtist = incoming.artist
 
-        let samePID = !incoming.persistentID.isEmpty && incoming.persistentID == prev.persistentID
-        let sameMeta = !incoming.name.isEmpty
-            && TextNormalizer.normalize(incoming.name) == TextNormalizer.normalize(prev.name)
-            && TextNormalizer.normalize(incoming.artist) == TextNormalizer.normalize(prev.artist)
+        // 1. Preserve metadata across glitches for the same active track
+        if let prev = lastStableTrack {
+            let samePID = !incoming.persistentID.isEmpty && incoming.persistentID == prev.persistentID
+            let sameMeta = !incoming.name.isEmpty
+                && TextNormalizer.normalize(incoming.name) == TextNormalizer.normalize(prev.name)
+                && TextNormalizer.normalize(incoming.artist) == TextNormalizer.normalize(prev.artist)
 
-        guard samePID || sameMeta else { return incoming }
+            if samePID || sameMeta {
+                if stablePID.isEmpty { stablePID = prev.persistentID }
+                if stableDuration < 1.0 && prev.duration >= 30.0 { stableDuration = prev.duration }
+                if stableAlbum.isEmpty { stableAlbum = prev.album }
+            }
+        }
 
-        let stablePID = incoming.persistentID.isEmpty ? prev.persistentID : incoming.persistentID
-        let stableDuration = (incoming.duration < 1.0 && prev.duration >= 30.0) ? prev.duration : incoming.duration
-        let stableAlbum = incoming.album.isEmpty ? prev.album : incoming.album
+        // 2. Backfill brand-new streaming tracks whose first AppleScript poll reports duration == 0
+        //    using the `com.apple.Music.playerInfo` Total Time hint that arrived immediately on track change.
+        if let hint = latestNotificationHint,
+           (now - hint.receivedAt) < 15.0,
+           !incoming.name.isEmpty,
+           TextNormalizer.normalize(incoming.name) == TextNormalizer.normalize(hint.name) {
+            if stableDuration < 1.0 && hint.duration >= 30.0 {
+                stableDuration = hint.duration
+            }
+            if stableArtist.isEmpty && !hint.artist.isEmpty {
+                stableArtist = hint.artist
+            }
+            if stableAlbum.isEmpty && !hint.album.isEmpty {
+                stableAlbum = hint.album
+            }
+        }
 
-        if stablePID == incoming.persistentID && stableDuration == incoming.duration && stableAlbum == incoming.album {
+        if stablePID == incoming.persistentID
+            && stableDuration == incoming.duration
+            && stableAlbum == incoming.album
+            && stableArtist == incoming.artist {
             return incoming
         }
 
         return TrackInfo(
             persistentID: stablePID,
             name: incoming.name,
-            artist: incoming.artist,
+            artist: stableArtist,
             album: stableAlbum,
             duration: stableDuration,
             position: incoming.position,
             state: incoming.state,
-            isFavorited: incoming.isFavorited
+            isFavorited: incoming.isFavorited,
+            isRepeatOne: incoming.isRepeatOne
         )
     }
 }
