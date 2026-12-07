@@ -2,15 +2,23 @@
 
 All notable changes to **AppleMusicChorus** are documented in this file.
 
+## [1.2.2] - 2026-12-07
+
+### Fixed
+- **Respect Apple Music Repeat One (单曲循环)**: `MusicBridge` now reads Apple Music's native `song repeat == one` state directly via AppleScript enum comparison, and `CruiseStateMachine` automatically loops back to the chorus start instead of calling `next track` (which previously forced Apple Music to skip even when Repeat One was enabled). The menu bar loop icon highlights automatically while following Apple Music Repeat One.
+- **Always enable Chorus Cruise on app launch**: `ChorusController` now automatically enables Chorus Cruise whenever the app starts, preventing confusion if the user paused cruise mode in a prior session before quitting.
+
 ## [1.2.1] - 2026-12-05
 
 ### Fixed
-- **Chorus-jump & track-switch playback state flickering**:
-  - Added deterministic `PlaybackSnapshotStabilizer` in `ChorusCore` with an 8-second post-seek / post-skip transition grace window, transient `.paused` debounce (so the menu bar icon no longer flashes between waveform and music note during chorus jumps), and streaming `duration == 0` / empty `persistentID` metadata preservation.
-  - Hardened `MusicBridge` AppleScript polling to use direct `player state` enum checks, individually guard every track attribute, and classify active-state `current track` metadata errors (`ACTIVE_NO_META`) as transient failures instead of `STOPPED`.
-  - Tuned `CruiseStateMachine` seek-verification retry interval (`0.55s → 0.95s`, max 3 attempts) and delayed background playlist prefetching (`0.5s → 2.5s`) so chorus-jump seeking and volume fade-in no longer collide with Apple Music streaming buffers.
-  - Decoupled `MenuBarExtra` label updates via `MenuBarIconModel` so the status bar icon only redraws on genuine state transitions instead of every 0.65s progress tick.
-  - Improved fade-out / fade-in transitions across track switches to eliminate redundant volume jumps and cancelled-task races.
+- **Root-cause fix for playback state flickering ("Playing" ↔ "No track detected")**:
+  - Moved `NSWorkspace.shared.runningApplications` / `NSRunningApplication` checks strictly onto `@MainActor` in `MusicBridge`, eliminating sporadic off-main-thread LaunchServices empty-array (`musicNotRunning`) false positives while Apple Music is actively playing.
+  - Added direct `NSWorkspace.didTerminateApplicationNotification` handling for genuine `Music.app` quits and a 2-poll guard against transient `.musicNotRunning` observations in `PlaybackSnapshotStabilizer`.
+  - Added deterministic `PlaybackSnapshotStabilizer` in `ChorusCore` with a 10-second post-seek / post-skip transition grace window, `com.apple.Music.playerInfo` metadata hint backfilling for brand-new streaming tracks, transient `.paused` debounce, and streaming `duration == 0` / empty `persistentID` preservation.
+  - Fixed a 3.4-second `-1731` prefetch stall on Apple Music streaming `URL track` items by checking `count of tracks of current playlist <= 1` before indexing.
+  - Hardened `MusicBridge` AppleScript polling with direct `player state` enum checks, per-attribute guards, and `ACTIVE_NO_META` transient classification.
+  - Decoupled `MenuBarExtra` label updates via `MenuBarIconModel` and improved fade-out / fade-in transitions across track switches.
+  - Added lightweight rolling transition log (`~/Library/Logs/AppleMusicChorus/diagnostic.log`, capped at 64 KB).
 
 ## [1.2.0] - 2026-12-04
 
